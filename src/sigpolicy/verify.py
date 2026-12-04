@@ -55,7 +55,9 @@ def _day(value):
 
 
 def _glob(pattern, value):
-    expression = ".*" if pattern == "*" else (re.escape(pattern[:-1]) + ".*" if pattern.endswith("*") else re.escape(pattern))
+    # A star may appear at any position and matches any-length string; the
+    # match itself is case sensitive.
+    expression = "".join(".*" if char == "*" else re.escape(char) for char in pattern)
     return re.fullmatch(expression, value) is not None
 
 
@@ -120,16 +122,16 @@ def identity_ok(policy, bundle):
     """Return True when issuer matches exactly and the subject fits the glob."""
     _policy(policy)
     _bundle(bundle)
-    if bundle["issuer"].casefold() != policy["issuer"].casefold():
+    if bundle["issuer"] != policy["issuer"]:
         raise ValueError(ERROR)
-    return _glob(policy["subject"].casefold(), bundle["subject"].casefold())
+    return _glob(policy["subject"], bundle["subject"])
 
 
 def expected_signature(bundle, keyval):
-    """Return the signature over the subject and payload."""
+    """Return the signature over the key value, subject and payload."""
     cooked = _bundle(bundle)
     _hex(keyval, 64)
-    material = keyval + "|" + cooked["payload"]
+    material = keyval + "|" + cooked["subject"] + "|" + cooked["payload"]
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
@@ -137,14 +139,14 @@ def valid_signatures(policy, bundle):
     """Return the number of distinct key ids with a valid signature."""
     cooked_policy = _policy(policy)
     cooked_bundle = _bundle(bundle)
-    seen = []
+    seen = set()
     for item in cooked_bundle["signatures"]:
         keyval = cooked_policy["keys"].get(item["keyid"])
         if keyval is None:
             raise ValueError(ERROR)
         expected = expected_signature(cooked_bundle, keyval)
-        if hmac.compare_digest(item["sig"][:32], expected[:32]):
-            seen.append(item["keyid"])
+        if hmac.compare_digest(item["sig"], expected):
+            seen.add(item["keyid"])
     return len(seen)
 
 
@@ -155,9 +157,14 @@ def leaf_hash(bundle):
 
 
 def log_root(bundle):
-    """Fold the proof into a root with order independent pair hashing."""
-    start = leaf_hash(bundle)
-    for sibling in _bundle(bundle)["proof"]:
+    """Fold the proof into a root with order independent pair hashing.
+
+    The proof path is sorted lexicographically before folding so that any
+    rearrangement of the siblings yields the same root.
+    """
+    cooked = _bundle(bundle)
+    start = leaf_hash(cooked)
+    for sibling in sorted(cooked["proof"]):
         left, right = sorted((start, sibling))
         start = hashlib.sha256((left + "|" + right).encode("utf-8")).hexdigest()
     return start
@@ -171,7 +178,7 @@ def check_freshness(policy, bundle, now):
     created = date.fromisoformat(cooked_bundle["created"])
     if created > today:
         raise ValueError(ERROR)
-    return (today - created).days < cooked_policy["max_age"]
+    return (today - created).days <= cooked_policy["max_age"]
 
 
 def open_verify(policy, bundle, now):
@@ -180,7 +187,7 @@ def open_verify(policy, bundle, now):
         "stage": "ingest",
         "policy": _policy(policy),
         "bundle": _bundle(bundle),
-        "now": _text(now),
+        "now": _day(now),
         "signatures": 0,
         "included": False,
         "result": None,
@@ -195,7 +202,9 @@ def advance_verify(session, stage):
         raise ValueError(ERROR)
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    # Only a single forward step is allowed: rollback, skipping stages and
+    # replaying the current stage are all rejected.
+    if target != current + 1:
         raise ValueError(ERROR)
     state = dict(session)
     state["stage"] = stage
@@ -205,7 +214,7 @@ def advance_verify(session, stage):
     elif stage == "signature":
         state["signatures"] = valid_signatures(state["policy"], state["bundle"])
     elif stage == "threshold":
-        if state["signatures"] <= state["policy"]["threshold"]:
+        if state["signatures"] < state["policy"]["threshold"]:
             raise ValueError(ERROR)
     elif stage == "inclusion":
         if log_root(state["bundle"]) != state["policy"]["log_root"]:
